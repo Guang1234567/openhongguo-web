@@ -717,3 +717,136 @@ export function buildMediaSegment(
   const mdat = makeBox('mdat', ...payloads)
   return concatBytes([moof, mdat])
 }
+
+const ENCRYPTION_BOX_TYPES = new Set(['senc', 'saiz', 'saio', 'pssh', 'schm', 'schi', 'sinf'])
+
+/**
+ * Rebuilds a clean stsd box from a raw stsd box inside moov:
+ * - renames encv/enca -> original frma (and normalizes hev1 -> hvc1 for iOS AVFoundation)
+ * - strips sinf boxes completely
+ */
+function rebuildCleanStsd(buf: Uint8Array, stsd: BoxView): Uint8Array {
+  const entryCount = readU32(buf, stsd.bodyStart + 4)
+  let pos = stsd.bodyStart + 8
+  const entries: Uint8Array[] = []
+
+  for (let i = 0; i < entryCount && pos + 8 <= stsd.end; i++) {
+    const entrySize = readU32(buf, pos)
+    if (entrySize < 8 || pos + entrySize > stsd.end) break
+    const entryEnd = pos + entrySize
+    const entryType = readType(buf, pos + 4)
+
+    const isVideo =
+      entryType === 'encv' ||
+      entryType === 'avc1' ||
+      entryType === 'avc3' ||
+      entryType === 'hvc1' ||
+      entryType === 'hev1' ||
+      entryType === 'mp4v'
+    const isAudio = entryType === 'enca' || entryType === 'mp4a'
+
+    if (!isVideo && !isAudio) {
+      entries.push(buf.slice(pos, entryEnd))
+      pos = entryEnd
+      continue
+    }
+
+    const fixedHeaderLen = isVideo ? 86 : 36
+    const childStart = pos + fixedHeaderLen
+    if (childStart > entryEnd) {
+      entries.push(buf.slice(pos, entryEnd))
+      pos = entryEnd
+      continue
+    }
+
+    let origFormat = entryType
+    const cleanChildren: Uint8Array[] = []
+    for (const child of iterBoxes(buf, childStart, entryEnd)) {
+      if (child.type === 'sinf') {
+        const frma = findBox(buf, child.bodyStart, child.end, 'frma')
+        if (frma && frma.end - frma.bodyStart >= 4) {
+          origFormat = readType(buf, frma.bodyStart)
+        }
+        continue
+      }
+      cleanChildren.push(buf.slice(child.start, child.end))
+    }
+
+    if (origFormat === 'hev1') origFormat = 'hvc1'
+    const entryFixed = buf.slice(pos + 8, childStart)
+    entries.push(makeBox(origFormat, entryFixed, ...cleanChildren))
+    pos = entryEnd
+  }
+
+  const countBuf = new Uint8Array(4)
+  writeU32(countBuf, 0, entries.length)
+  return makeFullBox('stsd', 0, 0, countBuf, ...entries)
+}
+
+function stripEncryptionFromContainer(buf: Uint8Array, box: BoxView): Uint8Array {
+  const children: Uint8Array[] = []
+  for (const child of iterBoxes(buf, box.bodyStart, box.end)) {
+    if (ENCRYPTION_BOX_TYPES.has(child.type)) {
+      continue
+    }
+    if (child.type === 'stsd') {
+      children.push(rebuildCleanStsd(buf, child))
+    } else if (
+      child.type === 'trak' ||
+      child.type === 'mdia' ||
+      child.type === 'minf' ||
+      child.type === 'stbl'
+    ) {
+      children.push(stripEncryptionFromContainer(buf, child))
+    } else {
+      children.push(buf.slice(child.start, child.end))
+    }
+  }
+  return makeBox(box.type, ...children)
+}
+
+/**
+ * Strips all CENC encryption metadata (sinf/senc/saiz/saio/pssh) from an entire MP4 buffer
+ * while keeping exact mdat/chunk offsets intact via a top-level `free` padding box.
+ * Used as a universal zero-server-bandwidth native <video src="blob:..."> fallback (e.g. iOS Safari).
+ */
+export function stripCencFromMp4(mp4: Uint8Array, moovStart: number, moovSize: number): Uint8Array {
+  const moovView: BoxView = {
+    type: 'moov',
+    start: moovStart,
+    headerSize: 8,
+    size: moovSize,
+    bodyStart: moovStart + 8,
+    end: moovStart + moovSize,
+  }
+  const cleanMoov = stripEncryptionFromContainer(mp4, moovView)
+
+  // If moov is at the end of the file (after mdat), we can simply replace the tail.
+  if (moovStart + moovSize === mp4.byteLength) {
+    const out = new Uint8Array(moovStart + cleanMoov.byteLength)
+    out.set(mp4.subarray(0, moovStart), 0)
+    out.set(cleanMoov, moovStart)
+    return out
+  }
+
+  const diff = moovSize - cleanMoov.byteLength
+  if (diff === 0) {
+    mp4.set(cleanMoov, moovStart)
+    return mp4
+  }
+  if (diff >= 8) {
+    // Write cleanMoov + standard top-level `free` padding so all mdat/stco/co64 offsets remain 100% untouched.
+    mp4.set(cleanMoov, moovStart)
+    const padStart = moovStart + cleanMoov.byteLength
+    writeU32(mp4, padStart, diff)
+    mp4[padStart + 4] = 0x66 // 'f'
+    mp4[padStart + 5] = 0x72 // 'r'
+    mp4[padStart + 6] = 0x65 // 'e'
+    mp4[padStart + 7] = 0x65 // 'e'
+    mp4.fill(0, padStart + 8, moovStart + moovSize)
+    return mp4
+  }
+
+  // Rare case: diff is 1..7 or negative (unencrypted MP4 without sinf/senc); original offsets already valid if unchanged.
+  return mp4
+}

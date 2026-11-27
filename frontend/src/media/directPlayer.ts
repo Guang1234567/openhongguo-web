@@ -1,11 +1,41 @@
-// Client-side direct CDN CENC-AES-CTR -> MSE player engine.
-// Fetches encrypted MP4 ranges directly from upstream CDN (CORS *), decrypts in browser
-// via WebCrypto / pure-JS AES-128-CTR, and feeds clean fMP4 segments into MediaSource.
+// Client-side direct CDN CENC-AES-CTR player engine.
+// Strategy 1 (Desktop, Android, iOS 17.1+): Range fetch + local AES-128-CTR + MSE / ManagedMediaSource.
+// Strategy 2 (All iOS versions / Safari / WeChat / MSE-less WebViews): Full CDN fetch (~3-10MB) +
+// local in-place AES-128-CTR decryption + clean native MP4 Blob URL.
 // Zero server video bandwidth, zero server ffmpeg load, instant native seeking.
 
 import type { StreamOption } from '@/api/client'
 import { createCencDecryptor, type CencDecryptor } from './aesCtr'
-import { buildInitSegment, buildMediaSegment, locateMoovBox, parseMoov, type ParsedMp4 } from './cencMp4'
+import {
+  buildInitSegment,
+  buildMediaSegment,
+  locateMoovBox,
+  parseMoov,
+  stripCencFromMp4,
+  type ParsedMp4,
+} from './cencMp4'
+
+const MAX_FULL_BLOB_BYTES = 96 * 1024 * 1024 // 96 MiB safety cap for full-download Blob fallback
+
+interface MediaSourceCtorLike {
+  new (): MediaSource
+  isTypeSupported(type: string): boolean
+}
+
+function isIosWebKit(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  if (/iP(hone|ad|od)/i.test(ua)) return true
+  // iPadOS 13+ desktop UA
+  return navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1
+}
+
+function getStandardMediaSource(): MediaSourceCtorLike | null {
+  if (typeof window === 'undefined') return null
+  if (isIosWebKit()) return null
+  if (typeof MediaSource !== 'undefined') return MediaSource
+  return null
+}
 
 export class DirectPlaybackUnsupportedError extends Error {
   constructor(message: string) {
@@ -19,6 +49,7 @@ export class DirectCencSession {
   private stream: StreamOption
   private mediaSource: MediaSource | null = null
   private objectUrl = ''
+  private usingSrcObject = false
   private parsed: ParsedMp4 | null = null
   private decryptor: CencDecryptor | null = null
   private activeUrl = ''
@@ -46,22 +77,67 @@ export class DirectCencSession {
   }
 
   static canAttempt(stream: StreamOption): boolean {
-    if (typeof MediaSource === 'undefined') return false
     if (!stream.direct_url) return false
-    // Separate-audio DASH titles still fall back to server remuxing
+    // Separate-audio DASH titles cannot be remuxed from a single MP4 URL
     if (stream.has_separate_audio) return false
     return true
   }
 
-  async start(startSeconds = 0): Promise<void> {
-    if (!DirectCencSession.canAttempt(this.stream)) {
-      throw new DirectPlaybackUnsupportedError('Browser or stream ineligible for direct MSE')
-    }
-
+  private getCandidateUrls(): string[] {
     const candidates = [this.stream.direct_url!]
     if (this.stream.backup_url && this.stream.backup_url !== this.stream.direct_url) {
       candidates.push(this.stream.backup_url)
     }
+    return candidates
+  }
+
+  private usingBlobMode = false
+
+  get isBlobMode(): boolean {
+    return this.usingBlobMode
+  }
+
+  async start(startSeconds = 0): Promise<void> {
+    if (!DirectCencSession.canAttempt(this.stream)) {
+      throw new DirectPlaybackUnsupportedError('Stream ineligible for direct playback')
+    }
+
+    const msCtor = getStandardMediaSource()
+    if (msCtor) {
+      try {
+        await this.startMseMode({ ctor: msCtor, isManaged: false }, startSeconds)
+        return
+      } catch (err) {
+        if (this.destroyed) return
+        // Clean up any partial MSE attachment before falling back to native decrypted Blob MP4
+        this.cleanupMseAttachment()
+        // If we already failed on missing key, no point retrying via Blob
+        if (err instanceof DirectPlaybackUnsupportedError && err.message.includes('Missing CENC key')) {
+          throw err
+        }
+      }
+    }
+
+    if (this.destroyed) return
+    await this.startFullBlobMode(startSeconds)
+  }
+
+  /** Switch an active MSE session to full client-side Blob MP4 playback on runtime decode error. */
+  async fallbackToBlob(startSeconds = 0): Promise<void> {
+    if (this.destroyed || this.usingBlobMode) {
+      throw new DirectPlaybackUnsupportedError('Already in Blob mode or destroyed')
+    }
+    this.abortCtrl.abort()
+    this.abortCtrl = new AbortController()
+    this.cleanupMseAttachment()
+    await this.startFullBlobMode(startSeconds)
+  }
+
+  private async startMseMode(
+    msInfo: { ctor: MediaSourceCtorLike; isManaged: boolean },
+    startSeconds: number,
+  ): Promise<void> {
+    const candidates = this.getCandidateUrls()
 
     // 1. Fetch leading bytes and parse complete moov atom directly from CDN
     let moovBytes: Uint8Array | null = null
@@ -107,17 +183,17 @@ export class DirectCencSession {
       throw new DirectPlaybackUnsupportedError('No playable video track parsed')
     }
 
-    // Verify browser MSE support for the exact video & audio codecs
-    const videoMime = this.pickSupportedVideoMime(parsed.videoTrack.mimeCodec)
+    // Verify browser MSE / ManagedMediaSource support for the exact video & audio codecs
+    const videoMime = this.pickSupportedVideoMime(msInfo.ctor, parsed.videoTrack.mimeCodec)
     if (!videoMime) {
       throw new DirectPlaybackUnsupportedError(`MSE does not support video codec: ${parsed.videoTrack.mimeCodec}`)
     }
     let audioMime = ''
     if (parsed.audioTrack) {
       const cand = `audio/mp4; codecs="${parsed.audioTrack.mimeCodec}"`
-      if (MediaSource.isTypeSupported(cand)) {
+      if (msInfo.ctor.isTypeSupported(cand)) {
         audioMime = cand
-      } else if (MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')) {
+      } else if (msInfo.ctor.isTypeSupported('audio/mp4; codecs="mp4a.40.2"')) {
         audioMime = 'audio/mp4; codecs="mp4a.40.2"'
       }
     }
@@ -125,28 +201,45 @@ export class DirectCencSession {
     if ((parsed.videoTrack.encrypted || parsed.audioTrack?.encrypted) && !this.stream.key_hex) {
       throw new DirectPlaybackUnsupportedError('Missing CENC key for encrypted stream')
     }
-    if (this.stream.key_hex) {
+    if (this.stream.key_hex && !this.decryptor) {
       this.decryptor = await createCencDecryptor(this.stream.key_hex)
     }
     if (this.destroyed) return
 
     this.parsed = parsed
 
-    // 2. Attach MediaSource to <video> and append clean Init Segments
-    const ms = new MediaSource()
+    // 2. Attach MediaSource / ManagedMediaSource to <video> and append clean Init Segments
+    const ms = new msInfo.ctor()
     this.mediaSource = ms
-    this.objectUrl = URL.createObjectURL(ms)
 
     const sourceOpened = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        ms.removeEventListener('sourceopen', onOpen)
+        reject(new Error('MediaSource open timeout'))
+      }, 4500)
       const onOpen = () => {
+        clearTimeout(timer)
         ms.removeEventListener('sourceopen', onOpen)
         resolve()
       }
       ms.addEventListener('sourceopen', onOpen)
-      setTimeout(() => reject(new Error('MediaSource open timeout')), 5000)
     })
 
-    this.video.src = this.objectUrl
+    if (msInfo.isManaged) {
+      // iOS 17.1+ ManagedMediaSource requires disableRemotePlayback = true and srcObject binding
+      try {
+        ;(this.video as HTMLVideoElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true
+      } catch {
+        // ignore
+      }
+      this.video.removeAttribute('src')
+      ;(this.video as HTMLVideoElement & { srcObject: unknown }).srcObject = ms
+      this.usingSrcObject = true
+    } else {
+      this.objectUrl = URL.createObjectURL(ms)
+      this.video.src = this.objectUrl
+      this.usingSrcObject = false
+    }
     this.video.load()
     await sourceOpened
     if (this.destroyed || ms.readyState !== 'open') return
@@ -184,11 +277,109 @@ export class DirectCencSession {
     this.schedulePump()
   }
 
-  destroy() {
+  /**
+   * Universal client-side fallback for iOS Safari (<17.1 or ManagedMediaSource rejection),
+   * WeChat/WebView, or browsers without MSE HEVC: downloads the complete short-drama MP4 (~3-10MB)
+   * directly from upstream CDN, decrypts CENC samples in-place, strips encryption boxes,
+   * and feeds a standard clear MP4 Blob URL to native <video>. Zero server traffic.
+   */
+  private async startFullBlobMode(startSeconds: number): Promise<void> {
+    if (this.stream.size && this.stream.size > MAX_FULL_BLOB_BYTES) {
+      throw new DirectPlaybackUnsupportedError('Episode file too large for full Blob decryption')
+    }
+
+    const candidates = this.getCandidateUrls()
+    let rawMp4: Uint8Array | null = null
+    let lastErr: unknown = null
+
+    for (const url of candidates) {
+      try {
+        const resp = await fetch(url, { signal: this.abortCtrl.signal })
+        if (!resp.ok) {
+          throw new Error(`CDN HTTP ${resp.status}`)
+        }
+        const cl = Number(resp.headers.get('content-length') || 0)
+        if (cl > MAX_FULL_BLOB_BYTES) {
+          throw new DirectPlaybackUnsupportedError('Episode file exceeds Blob size limit')
+        }
+        rawMp4 = new Uint8Array(await resp.arrayBuffer())
+        this.activeUrl = url
+        break
+      } catch (e) {
+        if (this.destroyed) return
+        lastErr = e
+      }
+    }
+
     if (this.destroyed) return
-    this.destroyed = true
-    this.seekToken++
-    this.abortCtrl.abort()
+    if (!rawMp4) {
+      throw lastErr instanceof Error ? lastErr : new DirectPlaybackUnsupportedError('Failed to download MP4 from CDN')
+    }
+
+    const loc = locateMoovBox(rawMp4)
+    if (!loc || loc.start + loc.size > rawMp4.byteLength) {
+      throw new DirectPlaybackUnsupportedError('Invalid MP4 structure (moov missing)')
+    }
+
+    const parsed = parseMoov(rawMp4, loc.start, loc.size)
+    if (!parsed.videoTrack) {
+      throw new DirectPlaybackUnsupportedError('No video track found in MP4')
+    }
+
+    const needsDecrypt = Boolean(parsed.videoTrack.encrypted || parsed.audioTrack?.encrypted)
+    if (needsDecrypt) {
+      if (!this.stream.key_hex) {
+        throw new DirectPlaybackUnsupportedError('Missing CENC key for encrypted stream')
+      }
+      if (!this.decryptor) {
+        this.decryptor = await createCencDecryptor(this.stream.key_hex)
+      }
+      if (this.destroyed) return
+
+      for (const track of [parsed.videoTrack, parsed.audioTrack]) {
+        if (!track || !track.encrypted) continue
+        for (let i = 0; i < track.samples.length; i++) {
+          if (this.destroyed) return
+          const s = track.samples[i]
+          if (!s.iv || s.size <= 0 || s.offset + s.size > rawMp4.byteLength) continue
+          const slice = rawMp4.subarray(s.offset, s.offset + s.size)
+          const plain = await this.decryptor.decrypt(slice, s.iv, s.subsamples)
+          rawMp4.set(plain, s.offset)
+        }
+      }
+    }
+    if (this.destroyed) return
+
+    const clearMp4 = stripCencFromMp4(rawMp4, loc.start, loc.size)
+    const blobBytes = new Uint8Array(new ArrayBuffer(clearMp4.byteLength))
+    blobBytes.set(clearMp4)
+    const blob = new Blob([blobBytes], { type: 'video/mp4' })
+    this.objectUrl = URL.createObjectURL(blob)
+
+    this.video.srcObject = null
+    this.usingSrcObject = false
+    this.usingBlobMode = true
+    this.video.preload = 'auto'
+    this.video.src = this.objectUrl
+    this.video.load()
+
+    const startAt = startSeconds > 1 && startSeconds < parsed.durationSec - 2 ? startSeconds : 0
+    if (startAt > 0) {
+      const seekOnReady = () => {
+        this.video.removeEventListener('loadedmetadata', seekOnReady)
+        if (!this.destroyed) {
+          try {
+            this.video.currentTime = startAt
+          } catch {
+            // ignore
+          }
+        }
+      }
+      this.video.addEventListener('loadedmetadata', seekOnReady)
+    }
+  }
+
+  private cleanupMseAttachment() {
     this.video.removeEventListener('timeupdate', this.onTimeUpdateBound)
     this.video.removeEventListener('seeking', this.onSeekingBound)
     if (this.mediaSource && this.mediaSource.readyState === 'open') {
@@ -198,6 +389,14 @@ export class DirectCencSession {
         // ignore
       }
     }
+    if (this.usingSrcObject) {
+      try {
+        this.video.srcObject = null
+      } catch {
+        // ignore
+      }
+      this.usingSrcObject = false
+    }
     if (this.objectUrl) {
       URL.revokeObjectURL(this.objectUrl)
       this.objectUrl = ''
@@ -205,17 +404,32 @@ export class DirectCencSession {
     this.mediaSource = null
     this.videoSb = null
     this.audioSb = null
+    this.parsed = null
+    this.loadedSegments.clear()
+    this.nextSegIndex = 0
   }
 
-  private pickSupportedVideoMime(codec: string): string {
+  destroy() {
+    if (this.destroyed) return
+    this.destroyed = true
+    this.seekToken++
+    this.abortCtrl.abort()
+    this.cleanupMseAttachment()
+  }
+
+  private pickSupportedVideoMime(msCtor: MediaSourceCtorLike, codec: string): string {
     const candidates = [`video/mp4; codecs="${codec}"`]
     if (codec.startsWith('hvc1.')) {
-      candidates.push(`video/mp4; codecs="${codec.replace('hvc1.', 'hev1.')}"`)
       candidates.push('video/mp4; codecs="hvc1.1.6.L120.90"')
+      candidates.push(`video/mp4; codecs="${codec.replace('hvc1.', 'hev1.')}"`)
       candidates.push('video/mp4; codecs="hev1.1.6.L120.90"')
     }
     for (const mime of candidates) {
-      if (MediaSource.isTypeSupported(mime)) return mime
+      try {
+        if (msCtor.isTypeSupported(mime)) return mime
+      } catch {
+        // ignore
+      }
     }
     return ''
   }

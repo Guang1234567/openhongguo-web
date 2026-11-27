@@ -189,6 +189,11 @@ function clearSlot(slot: 0 | 1) {
   const v = videoRefs.value[slot]
   if (v) {
     v.pause()
+    try {
+      v.srcObject = null
+    } catch {
+      // ignore
+    }
     v.removeAttribute('src')
     v.load()
   }
@@ -378,7 +383,15 @@ function onLoadedMetadata(slot: 0 | 1) {
     el.currentTime = Math.max(0, pendingResumeSec - streamOffsetSec.value)
   }
   pendingResumeSec = 0
-  el.play().catch(() => {})
+  el.play().catch(() => {
+    // Mobile/iOS browsers block unmuted autoplay without a direct user gesture:
+    // stop spinner and show play button so one tap starts playback cleanly.
+    if (slot === activeSlot.value) {
+      isBuffering.value = false
+      isPlaying.value = false
+      showHud(false)
+    }
+  })
 }
 
 function onCanPlay(slot: 0 | 1) {
@@ -454,6 +467,35 @@ function onEnded(slot: 0 | 1) {
 function onError(slot: 0 | 1) {
   if (slot !== activeSlot.value) {
     preloadReady.value = false
+    return
+  }
+  const session = slotDirect[slot]
+  if (session && !session.isBlobMode) {
+    const gen = slotLoadGen[slot]
+    const resumeAt = currentTime.value > 2 ? currentTime.value : 0
+    isBuffering.value = true
+    streamError.value = ''
+    void session
+      .fallbackToBlob(resumeAt)
+      .then(() => {
+        if (slotLoadGen[slot] !== gen) return
+        const el = videoRefs.value[slot]
+        if (el) {
+          applyAudioPrefs(el)
+          el.play().catch(() => {
+            isBuffering.value = false
+            isPlaying.value = false
+            showHud(false)
+          })
+        }
+      })
+      .catch(() => {
+        if (slotLoadGen[slot] !== gen) return
+        isBuffering.value = false
+        if (!props.playError && slotSrc.value[slot]) {
+          streamError.value = '视频流加载失败，请点击重新解析'
+        }
+      })
     return
   }
   isBuffering.value = false
