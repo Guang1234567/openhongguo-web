@@ -1,0 +1,1 @@
+# Keep this directory tracked so `//go:embed all:dist` compiles before frontend build.

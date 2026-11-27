@@ -1,0 +1,18 @@
+[Unit]
+Description=OpenHongguo Web Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/openhongguo-web
+ExecStart=/opt/openhongguo-web/openhongguo-web-linux-amd64 -addr :8080 -data /opt/openhongguo-web/data
+Restart=always
+RestartSec=3
+Environment=OHG_CACHE_MAX_MB=512
+# 如需外置签名服务可取消注释：
+# Environment=OHG_SIGNER_URL=http://127.0.0.1:19830
+# Environment=OHG_SIGNER_TOKEN=your-token
+
+[Install]
+WantedBy=multi-user.target

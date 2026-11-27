@@ -1,0 +1,8 @@
+.git
+.gitignore
+data
+dist
+frontend/node_modules
+backend/data
+*.exe
+*.log

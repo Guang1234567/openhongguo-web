@@ -1,0 +1,42 @@
+# Runtime data, anonymous device profiles & decrypted media caches
+data/
+backend/data/
+media-cache/
+anonymous.json
+settings.json
+*.mp4
+*.heic
+*.heif
+*.tmp
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Build artifacts & embedded frontend dist
+/dist/
+/frontend/dist/
+backend/web/dist/*
+!backend/web/dist/.keep
+*.exe
+*.out
+*.test
+coverage.*
+
+# Frontend dependencies & caches
+frontend/node_modules/
+frontend/.vite/
+*.tsbuildinfo
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,25 @@
+services:
+  openhongguo-web:
+    build: .
+    container_name: openhongguo-web
+    restart: unless-stopped
+    ports:
+      - "${OHG_PORT:-8080}:8080"
+    environment:
+      - OHG_ADDR=:8080
+      - OHG_DATA_DIR=/data
+      - OHG_CACHE_MAX_MB=${OHG_CACHE_MAX_MB:-512}
+      # 如果未来内置签名失效，可启用下方 openhongguo-signer 并将 OHG_SIGNER_URL 设为 http://signer:19830
+      - OHG_SIGNER_URL=${OHG_SIGNER_URL:-}
+      - OHG_SIGNER_TOKEN=${OHG_SIGNER_TOKEN:-}
+    volumes:
+      - ./data:/data
+
+  # 可选：外置签名服务（平时不需要启动；内置签名失效时执行 docker compose --profile signer up -d）
+  signer:
+    image: beilunyang/openhongguo-signer:latest
+    container_name: openhongguo-signer
+    profiles: ["signer"]
+    restart: unless-stopped
+    environment:
+      - SIGNER_TOKEN=${OHG_SIGNER_TOKEN:-}
