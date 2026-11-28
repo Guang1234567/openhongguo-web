@@ -5,8 +5,15 @@ interface PendingJob {
   reject: (err: Error) => void
 }
 
-const MAX_CACHE = 320
-const WORKER_COUNT = 2
+const MAX_CACHE = 400
+const WORKER_COUNT = (() => {
+  if (typeof navigator === 'undefined') return 2
+  const ua = navigator.userAgent || ''
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua)
+  if (isMobile) return 2
+  const cores = navigator.hardwareConcurrency || 4
+  return Math.min(4, Math.max(2, cores >= 4 ? 4 : 2))
+})()
 
 const blobCache = new Map<string, string>()
 const inflight = new Map<string, Promise<string>>()
@@ -105,6 +112,56 @@ function putCache(key: string, blobUrl: string) {
     blobCache.delete(oldest)
     if (oldUrl) URL.revokeObjectURL(oldUrl)
   }
+}
+
+/**
+ * Synchronously checks if a cover URL is already decoded in memory (or natively renderable).
+ * Avoids any placeholder flash when swapping pre-decoded batches.
+ */
+export function getCachedCoverUrl(rawUrl?: string): string {
+  if (!rawUrl) return ''
+  if (!/^https?:\/\//i.test(rawUrl)) return rawUrl
+  if (!isLikelyHeicUrl(rawUrl)) return rawUrl
+  const key = cacheKeyOf(rawUrl)
+  const hit = blobCache.get(key)
+  if (hit) {
+    blobCache.delete(key)
+    blobCache.set(key, hit)
+    return hit
+  }
+  return ''
+}
+
+/**
+ * Low-priority background prefetch & HEIC pre-decoding for upcoming batch posters,
+ * so clicking "换一批" displays crisp posters with zero decode wait.
+ */
+export function prefetchCoverUrls(urls: (string | undefined)[], limit = 12) {
+  const unique: string[] = []
+  const seen = new Set<string>()
+  for (const u of urls) {
+    if (!u || seen.has(u)) continue
+    seen.add(u)
+    if (!isLikelyHeicUrl(u)) continue
+    if (blobCache.has(cacheKeyOf(u)) || inflight.has(cacheKeyOf(u))) continue
+    unique.push(u)
+    if (unique.length >= limit) break
+  }
+  if (!unique.length) return
+
+  // Stagger slightly so visible first-screen posters always decode first
+  let idx = 0
+  const pump = () => {
+    if (idx >= unique.length) return
+    const batch = unique.slice(idx, idx + 2)
+    idx += batch.length
+    Promise.allSettled(batch.map((u) => resolveCoverUrl(u))).then(() => {
+      if (idx < unique.length) {
+        setTimeout(pump, 60)
+      }
+    })
+  }
+  setTimeout(pump, 250)
 }
 
 /**

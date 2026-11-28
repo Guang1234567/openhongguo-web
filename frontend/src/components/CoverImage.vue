@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { resolveCoverUrl } from '@/media/heicLoader'
+import { getCachedCoverUrl, resolveCoverUrl } from '@/media/heicLoader'
 
 const props = defineProps<{
   src?: string
@@ -8,7 +8,7 @@ const props = defineProps<{
   fallbackText?: string
 }>()
 
-const resolvedSrc = ref('')
+const resolvedSrc = ref(getCachedCoverUrl(props.src))
 const failed = ref(false)
 let seq = 0
 
@@ -17,6 +17,11 @@ async function load(raw?: string) {
   failed.value = false
   if (!raw) {
     resolvedSrc.value = ''
+    return
+  }
+  const cached = getCachedCoverUrl(raw)
+  if (cached) {
+    resolvedSrc.value = cached
     return
   }
   const out = await resolveCoverUrl(raw)

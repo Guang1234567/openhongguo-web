@@ -293,19 +293,42 @@ func (s *Server) loadDiscoverFirstPage(ctx context.Context, ch string) (*sdk.Pag
 // after server startup so the first browser visits render instantaneously.
 func (s *Server) Warmup() {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
-		for _, ch := range []string{"推荐", "电影", "找剧"} {
+		for _, ch := range []string{"推荐", "电影", "找剧", "真人剧", "漫剧", "经典"} {
 			channel := ch
-			_, _ = s.cache.GetOrLoad(ctx, "discover:"+channel+":", 3*time.Minute, false, func(ctx context.Context) (any, error) {
+			if val, err := s.cache.GetOrLoad(ctx, "discover:"+channel+":", 3*time.Minute, false, func(ctx context.Context) (any, error) {
 				return s.loadDiscoverFirstPage(ctx, channel)
-			})
+			}); err == nil {
+				if page, ok := val.(*sdk.Page[model.SeriesSummary]); ok && page.HasMore && page.Cursor != "" {
+					// Pre-warm page 2 for the top 3 landing channels so the very first "换一批" is 0-wait.
+					if channel == "推荐" || channel == "电影" || channel == "找剧" {
+						s.prefetchDiscoverNext(channel, page.Cursor)
+					}
+				}
+			}
 		}
 		_, _ = s.cache.GetOrLoad(ctx, "rank:::", 5*time.Minute, false, func(ctx context.Context) (any, error) {
 			return s.getClient().ShortRank(ctx, sdk.ShortRankQuery{})
 		})
 		_, _ = s.cache.GetOrLoad(ctx, "cues", 30*time.Minute, false, func(ctx context.Context) (any, error) {
 			return s.getClient().SearchCues(ctx)
+		})
+	}()
+}
+
+// prefetchDiscoverNext asynchronously warms the next cursor page into s.cache
+// right after a user consumes the current page (read-ahead cache, ~15KB/page).
+func (s *Server) prefetchDiscoverNext(ch, cursor string) {
+	if cursor == "" {
+		return
+	}
+	key := "discover:" + ch + ":" + cursor
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, _ = s.cache.GetOrLoad(ctx, key, 3*time.Minute, false, func(ctx context.Context) (any, error) {
+			return s.getClient().Discover(ctx, sdk.DiscoverOptions{Channel: ch, Cursor: cursor})
 		})
 	}()
 }
@@ -334,20 +357,31 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 
 	var page *sdk.Page[model.SeriesSummary]
 	var err error
+	cacheKey := "discover:" + ch + ":" + cursor
 	if cursor == "" {
 		var val any
-		val, err = s.cache.GetOrLoad(ctx, "discover:"+ch+":", 3*time.Minute, force, func(ctx context.Context) (any, error) {
+		val, err = s.cache.GetOrLoad(ctx, cacheKey, 3*time.Minute, force, func(ctx context.Context) (any, error) {
 			return s.loadDiscoverFirstPage(ctx, ch)
 		})
 		if err == nil {
 			page = val.(*sdk.Page[model.SeriesSummary])
 		}
 	} else {
-		page, err = s.getClient().Discover(ctx, sdk.DiscoverOptions{Channel: ch, Cursor: cursor})
+		var val any
+		val, err = s.cache.GetOrLoad(ctx, cacheKey, 3*time.Minute, force, func(ctx context.Context) (any, error) {
+			return s.getClient().Discover(ctx, sdk.DiscoverOptions{Channel: ch, Cursor: cursor})
+		})
+		if err == nil {
+			page = val.(*sdk.Page[model.SeriesSummary])
+		}
 	}
 	if err != nil {
 		writeSDKError(w, err)
 		return
+	}
+	// Read-ahead: warm the next cursor page in the background so subsequent "换一批" hits memory (~3ms).
+	if page.HasMore && page.Cursor != "" {
+		s.prefetchDiscoverNext(ch, page.Cursor)
 	}
 	s.prefetchSummaryCovers(page.Items)
 	writeJSON(w, http.StatusOK, page)

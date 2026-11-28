@@ -24,9 +24,20 @@ type Transport struct {
 	logger sdk.Logger
 }
 
-// New 返回单个请求超时 30 秒的 Transport。
+// New 返回带长连接池与 HTTP/2 复用的匿名 Transport，减少跨境重复 TCP/TLS 握手开销。
 func New() *Transport {
-	return &Transport{client: &http.Client{Timeout: 30 * time.Second}}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	return &Transport{client: &http.Client{Timeout: 30 * time.Second, Transport: tr}}
 }
 
 // SetLogger 让每个请求的方法、脱敏后的 URL 和状态码写进 logger。
