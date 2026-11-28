@@ -104,9 +104,13 @@ func (f *flexInt64) UnmarshalJSON(b []byte) error {
 }
 
 type catalogVideo struct {
-	SeriesID    flexString `json:"series_id"`
-	Title       string     `json:"title"`
-	VideoDetail struct {
+	SeriesID     flexString `json:"series_id"`
+	Title        string     `json:"title"`
+	SubTitle     string     `json:"sub_title"`
+	Cover        string     `json:"cover"`
+	HorizCover   string     `json:"horiz_cover"`
+	EpisodeCount int        `json:"episode_cnt"`
+	VideoDetail  struct {
 		Title        string            `json:"series_title"`
 		Intro        string            `json:"series_intro"`
 		Cover        string            `json:"series_cover"`
@@ -122,6 +126,8 @@ type seriesCard struct {
 	Title        string     `json:"series_title"`
 	Intro        string     `json:"series_intro"`
 	Cover        string     `json:"series_cover"`
+	CoverAlt     string     `json:"cover"`
+	HorizCover   string     `json:"horiz_cover"`
 	EpisodeCount int        `json:"episode_cnt"`
 }
 
@@ -288,11 +294,16 @@ func appendCatalogCell(page *CatalogPage, cell catalogCell) {
 		}
 		count := v.VideoDetail.EpisodeCount
 		if count == 0 {
+			count = v.EpisodeCount
+		}
+		if count == 0 {
 			count = len(v.VideoDetail.VideoList)
 		}
+		cover := firstNonEmpty(v.VideoDetail.Cover, v.Cover, v.HorizCover)
+		desc := firstNonEmpty(v.VideoDetail.Intro, v.SubTitle)
 		page.Items = append(page.Items, model.SeriesSummary{
-			ID: id, Title: title, Description: v.VideoDetail.Intro,
-			CoverURL: v.VideoDetail.Cover, EpisodeCount: count,
+			ID: id, Title: title, Description: desc,
+			CoverURL: cover, CoverExpiresAt: URLLifetime(cover), EpisodeCount: count,
 		})
 	}
 	if cell.VideoDetail != nil {
@@ -304,9 +315,10 @@ func appendCatalogCell(page *CatalogPage, cell catalogCell) {
 			if id == "" || card.Title == "" {
 				continue
 			}
+			cover := firstNonEmpty(card.Cover, card.CoverAlt, card.HorizCover)
 			page.Items = append(page.Items, model.SeriesSummary{
 				ID: id, Title: card.Title, Description: card.Intro,
-				CoverURL: card.Cover, EpisodeCount: card.EpisodeCount,
+				CoverURL: cover, CoverExpiresAt: URLLifetime(cover), EpisodeCount: card.EpisodeCount,
 			})
 		}
 	}
@@ -453,9 +465,11 @@ func ParseSearchTab(raw []byte, tabType int) (*CatalogPage, error) {
 				title := strings.TrimSpace(v.VideoDetail.Title)
 				id := v.SeriesID.String()
 				if id != "" && title != "" {
+					cover := firstNonEmpty(v.VideoDetail.Cover, v.Cover, v.HorizCover)
+					desc := firstNonEmpty(v.VideoDetail.Intro, v.SubTitle)
 					page.Items = append(page.Items, model.SeriesSummary{
-						ID: id, Title: title, Description: v.VideoDetail.Intro,
-						CoverURL: v.VideoDetail.Cover, CoverExpiresAt: URLLifetime(v.VideoDetail.Cover),
+						ID: id, Title: title, Description: desc,
+						CoverURL: cover, CoverExpiresAt: URLLifetime(cover),
 						EpisodeCount: v.VideoDetail.EpisodeCount,
 					})
 					continue
@@ -469,9 +483,10 @@ func ParseSearchTab(raw []byte, tabType int) (*CatalogPage, error) {
 					if cid == "" || ctitle == "" {
 						continue
 					}
+					cover := firstNonEmpty(card.Cover, card.CoverAlt, card.HorizCover)
 					page.Items = append(page.Items, model.SeriesSummary{
 						ID: cid, Title: ctitle, Description: card.Intro,
-						CoverURL: card.Cover, EpisodeCount: card.EpisodeCount,
+						CoverURL: cover, CoverExpiresAt: URLLifetime(cover), EpisodeCount: card.EpisodeCount,
 					})
 				}
 			}
