@@ -9,46 +9,257 @@ import { Play, ChevronRight, RefreshCw } from 'lucide-vue-next'
 defineOptions({ name: 'HomeView' })
 
 const channels = ['推荐', '真人剧', '漫剧', '电影', '找剧', '经典']
+const BATCH_SIZE = 12
 const activeChannel = ref('推荐')
 const items = ref<SeriesSummary[]>([])
 const cursor = ref('')
 const hasMore = ref(false)
 const loading = ref(false)
+const swapping = ref(false)
 const loadingMore = ref(false)
 const error = ref('')
 
-async function loadChannel(ch: string, reset = true, forceRefresh = false) {
-  activeChannel.value = ch
-  if (reset) {
-    loading.value = true
-    error.value = ''
-    items.value = []
-    cursor.value = ''
-  } else {
-    loadingMore.value = true
+interface ChannelState {
+  items: SeriesSummary[]
+  cursor: string
+  hasMore: boolean
+  seenIds: Set<string>
+  buffer: SeriesSummary[]
+  allPool: SeriesSummary[]
+  prefetchPromise: Promise<void> | null
+}
+
+const channelCache = new Map<string, ChannelState>()
+let viewGen = 0
+
+function getOrCreateState(ch: string): ChannelState {
+  let st = channelCache.get(ch)
+  if (!st) {
+    st = {
+      items: [],
+      cursor: '',
+      hasMore: false,
+      seenIds: new Set(),
+      buffer: [],
+      allPool: [],
+      prefetchPromise: null,
+    }
+    channelCache.set(ch, st)
+  }
+  return st
+}
+
+function syncViewFromState(ch: string, st: ChannelState) {
+  if (activeChannel.value !== ch) return
+  items.value = [...st.items]
+  cursor.value = st.cursor
+  hasMore.value = Boolean((st.hasMore && st.cursor) || st.buffer.length > 0)
+}
+
+function addUniqueToPool(st: ChannelState, list: SeriesSummary[]) {
+  const poolIds = new Set(st.allPool.map((x) => x.id))
+  for (const it of list) {
+    if (!poolIds.has(it.id)) {
+      poolIds.add(it.id)
+      st.allPool.push(it)
+    }
+  }
+}
+
+function pushFreshToBuffer(st: ChannelState, incoming: SeriesSummary[]) {
+  const bufIds = new Set(st.buffer.map((x) => x.id))
+  for (const it of incoming) {
+    if (!st.seenIds.has(it.id) && !bufIds.has(it.id)) {
+      bufIds.add(it.id)
+      st.buffer.push(it)
+    }
+  }
+}
+
+/**
+ * Silently prefetches the next batch along the channel cursor so clicking "换一批"
+ * or "加载更多" swaps instantly (<10ms) with genuinely new items.
+ */
+function ensureBuffer(ch: string, minCount = BATCH_SIZE): Promise<void> {
+  const st = getOrCreateState(ch)
+  if (st.buffer.length >= minCount || !st.hasMore || !st.cursor) {
+    return Promise.resolve()
+  }
+  if (st.prefetchPromise) {
+    return st.prefetchPromise
   }
 
-  try {
-    const page = await api.discover(ch, reset ? '' : cursor.value, forceRefresh)
-    const incoming = page.items || []
-    if (reset) {
-      items.value = incoming
-    } else {
-      const seen = new Set(items.value.map((i) => i.id))
-      items.value.push(...incoming.filter((i) => !seen.has(i.id)))
+  const run = (async () => {
+    // At most 2 lightweight cursor hops per background refill to keep buffer stocked with >= 12 fresh items
+    let hops = 0
+    while (st.buffer.length < minCount && st.hasMore && st.cursor && hops < 2) {
+      hops++
+      try {
+        const nextPage = await api.discover(ch, st.cursor, false)
+        const incoming = nextPage.items || []
+        addUniqueToPool(st, incoming)
+        pushFreshToBuffer(st, incoming)
+        st.cursor = nextPage.cursor || ''
+        st.hasMore = Boolean(nextPage.has_more && nextPage.cursor)
+        // If current screen still has fewer than BATCH_SIZE items (e.g. fast first paint), top it up smoothly
+        if (st.items.length < BATCH_SIZE && st.buffer.length > 0) {
+          const need = BATCH_SIZE - st.items.length
+          const extra = st.buffer.splice(0, need)
+          for (const it of extra) st.seenIds.add(it.id)
+          st.items.push(...extra)
+          syncViewFromState(ch, st)
+        }
+        if (incoming.length === 0) break
+      } catch {
+        break
+      }
     }
-    cursor.value = page.cursor || ''
-    hasMore.value = Boolean(page.has_more && page.cursor)
+    syncViewFromState(ch, st)
+  })()
+
+  st.prefetchPromise = run.finally(() => {
+    if (st.prefetchPromise === run) {
+      st.prefetchPromise = null
+    }
+  })
+  return st.prefetchPromise
+}
+
+async function selectChannel(ch: string, forceReload = false) {
+  const gen = ++viewGen
+  activeChannel.value = ch
+  error.value = ''
+
+  const st = getOrCreateState(ch)
+  if (!forceReload && st.items.length > 0) {
+    loading.value = false
+    syncViewFromState(ch, st)
+    void ensureBuffer(ch)
+    return
+  }
+
+  loading.value = true
+  items.value = []
+  cursor.value = ''
+  hasMore.value = false
+
+  try {
+    const page = await api.discover(ch, '', forceReload)
+    if (gen !== viewGen) return
+
+    const incoming = page.items || []
+    st.seenIds.clear()
+    st.buffer = []
+    st.allPool = []
+    addUniqueToPool(st, incoming)
+
+    // For large single-page responses (e.g. 电影 35 items, 经典 32 items), show a crisp first batch
+    // and stash the remainder in buffer so "换一批" swaps instantaneously with zero extra requests.
+    const initialTake = incoming.length > 18 ? 18 : incoming.length
+    st.items = incoming.slice(0, initialTake)
+    for (const it of st.items) st.seenIds.add(it.id)
+    pushFreshToBuffer(st, incoming.slice(initialTake))
+
+    st.cursor = page.cursor || ''
+    st.hasMore = Boolean(page.has_more && page.cursor)
+
+    syncViewFromState(ch, st)
+    void ensureBuffer(ch)
+  } catch (e: any) {
+    if (gen !== viewGen) return
+    error.value = e?.message || '加载失败，请稍后重试'
+  } finally {
+    if (gen === viewGen) {
+      loading.value = false
+    }
+  }
+}
+
+/**
+ * True "换一批": advances along cursor/buffer to always show fresh unseen items
+ * instead of resetting to offset=0 (which previously took ~10s and repeated old cards).
+ */
+async function swapBatch() {
+  const ch = activeChannel.value
+  const st = getOrCreateState(ch)
+  if (loading.value || swapping.value) return
+  swapping.value = true
+  error.value = ''
+
+  try {
+    const batchSize = st.items.length >= 18 ? 18 : BATCH_SIZE
+
+    // 1. If buffer is empty, wait for in-flight prefetch or fetch 1 cursor page (~1-2s)
+    if (st.buffer.length === 0) {
+      if (st.prefetchPromise) {
+        await st.prefetchPromise
+      } else if (st.hasMore && st.cursor) {
+        await ensureBuffer(ch, batchSize)
+      }
+    }
+
+    // 2. Instant swap from preloaded fresh buffer
+    if (st.buffer.length > 0) {
+      const nextBatch = st.buffer.splice(0, batchSize)
+      for (const it of nextBatch) st.seenIds.add(it.id)
+      st.items = nextBatch
+      syncViewFromState(ch, st)
+      // Silently refill next batch in background
+      void ensureBuffer(ch, batchSize)
+      return
+    }
+
+    // 3. Channel reached the end (e.g. finite tab like 经典): rotate/shuffle cached pool or reload fresh
+    const currentIds = new Set(st.items.map((x) => x.id))
+    const rotated = st.allPool.filter((x) => !currentIds.has(x.id))
+    if (rotated.length > 0) {
+      st.seenIds.clear()
+      // Shuffle so each wrap-around feels fresh
+      const shuffled = [...rotated]
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1))
+        ;[shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]
+      }
+      const nextBatch = shuffled.slice(0, batchSize)
+      st.items = nextBatch
+      for (const it of nextBatch) st.seenIds.add(it.id)
+      pushFreshToBuffer(st, shuffled.slice(batchSize))
+      syncViewFromState(ch, st)
+      return
+    }
+
+    // Fallback: fresh reload from upstream
+    await selectChannel(ch, true)
+  } finally {
+    swapping.value = false
+  }
+}
+
+async function loadMore() {
+  const ch = activeChannel.value
+  const st = getOrCreateState(ch)
+  if (loadingMore.value || loading.value) return
+  loadingMore.value = true
+  try {
+    if (st.buffer.length === 0) {
+      await ensureBuffer(ch, BATCH_SIZE)
+    }
+    if (st.buffer.length > 0) {
+      const extra = st.buffer.splice(0, BATCH_SIZE)
+      for (const it of extra) st.seenIds.add(it.id)
+      st.items.push(...extra)
+      syncViewFromState(ch, st)
+      void ensureBuffer(ch, BATCH_SIZE)
+    }
   } catch (e: any) {
     error.value = e?.message || '加载失败，请稍后重试'
   } finally {
-    loading.value = false
     loadingMore.value = false
   }
 }
 
 onMounted(() => {
-  loadChannel(activeChannel.value, true)
+  void selectChannel(activeChannel.value, false)
 })
 </script>
 
@@ -90,14 +301,14 @@ onMounted(() => {
           :key="ch"
           class="chip"
           :class="{ active: activeChannel === ch }"
-          @click="loadChannel(ch, true)"
+          @click="selectChannel(ch, false)"
         >
           {{ ch }}
         </button>
       </div>
-      <button class="btn btn-sm refresh-btn" :disabled="loading" @click="loadChannel(activeChannel, true, true)">
-        <RefreshCw :size="13" />
-        换一批
+      <button class="btn btn-sm refresh-btn" :disabled="loading || swapping" @click="swapBatch">
+        <RefreshCw :size="13" :class="{ spinning: swapping }" />
+        {{ swapping ? '切换中…' : '换一批' }}
       </button>
     </div>
 
@@ -110,7 +321,7 @@ onMounted(() => {
 
     <div v-else-if="error && !items.length" class="state-box">
       <p>{{ error }}</p>
-      <button class="btn btn-primary" @click="loadChannel(activeChannel, true)">重新加载</button>
+      <button class="btn btn-primary" @click="selectChannel(activeChannel, true)">重新加载</button>
     </div>
 
     <template v-else>
@@ -127,7 +338,7 @@ onMounted(() => {
       </div>
 
       <div v-if="hasMore" class="load-more-wrap">
-        <button class="btn" :disabled="loadingMore" @click="loadChannel(activeChannel, false)">
+        <button class="btn" :disabled="loadingMore" @click="loadMore">
           {{ loadingMore ? '正在加载更多…' : '加载更多' }}
         </button>
       </div>
@@ -253,5 +464,15 @@ onMounted(() => {
 .refresh-btn {
   flex-shrink: 0;
   height: 32px;
+}
+
+.spinning {
+  animation: ohg-spin 0.8s linear infinite;
+}
+
+@keyframes ohg-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 </style>

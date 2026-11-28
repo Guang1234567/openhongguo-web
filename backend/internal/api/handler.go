@@ -263,8 +263,9 @@ func (s *Server) loadDiscoverFirstPage(ctx context.Context, ch string) (*sdk.Pag
 	if err != nil {
 		return nil, err
 	}
-	// Top up first page to at least 12 items so 6-column desktop and 2/3-column mobile grids stay balanced.
-	if len(p1.Items) < 12 && p1.HasMore && p1.Cursor != "" {
+	// Only top up synchronously when the first page is unusually sparse (< 6 items),
+	// avoiding an extra serial upstream round-trip (~2-3s) on normal pages.
+	if len(p1.Items) < 6 && p1.HasMore && p1.Cursor != "" {
 		if p2, err2 := s.getClient().Discover(ctx, sdk.DiscoverOptions{Channel: ch, Cursor: p1.Cursor}); err2 == nil && p2 != nil {
 			seen := make(map[string]struct{}, len(p1.Items))
 			merged := make([]model.SeriesSummary, 0, len(p1.Items)+len(p2.Items))
@@ -288,26 +289,21 @@ func (s *Server) loadDiscoverFirstPage(ctx context.Context, ch string) (*sdk.Pag
 	return p1, nil
 }
 
-// Warmup prefetches the default landing endpoints and their poster images asynchronously
-// after server startup so the very first browser visit renders instantaneously.
+// Warmup prefetches the default landing endpoints asynchronously
+// after server startup so the first browser visits render instantaneously.
 func (s *Server) Warmup() {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
-		if val, err := s.cache.GetOrLoad(ctx, "discover:推荐:", 3*time.Minute, false, func(ctx context.Context) (any, error) {
-			return s.loadDiscoverFirstPage(ctx, "推荐")
-		}); err == nil {
-			if page, ok := val.(*sdk.Page[model.SeriesSummary]); ok {
-				s.prefetchSummaryCovers(page.Items)
-			}
+		for _, ch := range []string{"推荐", "电影", "找剧"} {
+			channel := ch
+			_, _ = s.cache.GetOrLoad(ctx, "discover:"+channel+":", 3*time.Minute, false, func(ctx context.Context) (any, error) {
+				return s.loadDiscoverFirstPage(ctx, channel)
+			})
 		}
-		if val, err := s.cache.GetOrLoad(ctx, "rank:::", 5*time.Minute, false, func(ctx context.Context) (any, error) {
+		_, _ = s.cache.GetOrLoad(ctx, "rank:::", 5*time.Minute, false, func(ctx context.Context) (any, error) {
 			return s.getClient().ShortRank(ctx, sdk.ShortRankQuery{})
-		}); err == nil {
-			if rk, ok := val.(*model.ShortRanking); ok {
-				s.prefetchRankCovers(rk.Items)
-			}
-		}
+		})
 		_, _ = s.cache.GetOrLoad(ctx, "cues", 30*time.Minute, false, func(ctx context.Context) (any, error) {
 			return s.getClient().SearchCues(ctx)
 		})
